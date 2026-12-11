@@ -170,7 +170,7 @@ def test_only_the_uv_install_and_router_cells_run_in_the_kernel():
     assert '"--require-hashes", "--only-binary", ":all:"' in install and '"--managed-python"' in install
     assert "sys.executable" not in install.split("SKIP_INSTALL = ", 1)[1]
     lock = (ROOT / "tutorials" / "requirements-colab.lock.txt").read_text(encoding="utf-8")
-    for pin in ("torch==2.14.0", "transformers==4.57.6", "timm==1.0.29", "scipy==1.18.1", "numpy==2.5.3"):
+    for pin in ("torch==2.14.0", "transformers==5.20.2", "timm==1.0.29", "scipy==1.18.1", "numpy==2.5.3"):
         assert f"\n{pin} \\" in lock
 
 

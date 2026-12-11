@@ -15,7 +15,7 @@ torch = pytest.importorskip("torch")
 transformers = pytest.importorskip("transformers")
 pytest.importorskip("scipy")
 
-from safetensors.torch import save_file  # noqa: E402
+from safetensors.torch import load_file, save_file  # noqa: E402
 
 from detr_detection_pipeline import (  # noqa: E402
     ARTIFACT_FORMAT,
@@ -144,3 +144,59 @@ def test_apply_artifact_refuses_mismatched_adapters(tmp_path, data):
     save_file(tensor, str(partial), metadata=metadata)
     with pytest.raises(ValueError, match="missing trainable tensors"):
         _tiny_pipeline().apply_artifact(partial)
+
+
+# The same trainable tensor under both majors' names (4.57.6, 5.20.2), as read from the two libraries.
+RENAMED = (
+    (".self_attn.out_proj.", ".self_attn.o_proj."),
+    (".encoder_attn.out_proj.", ".encoder_attn.o_proj."),
+    (".fc1.", ".mlp.fc1."),
+    (".fc2.", ".mlp.fc2."),
+)
+MAJOR = int(transformers.__version__.split(".", 1)[0])
+
+
+def _under_the_other_major(name: str) -> str:
+    for four, five in RENAMED:
+        here, other = (five, four) if MAJOR >= 5 else (four, five)
+        if here in name:
+            return name.replace(here, other)
+    return name
+
+
+@pytest.mark.parametrize("damage", ["renamed", "renamed and unknown", "unknown", "missing", "shape"])
+def test_a_refused_adapter_changes_no_tensor_and_names_its_cause(tmp_path, damage):
+    donor, target = _tiny_pipeline(seed=1), _tiny_pipeline(seed=2)
+    donor.adapted, donor.frozen_prefixes = True, (pipeline_module.BACKBONE_PREFIX,)
+    path = tmp_path / "adapter.safetensors"
+    donor.save_artifact(path)
+    metadata = {"format": ARTIFACT_FORMAT, "model_id": MODEL_ID, "model_key": MODEL_KEY}
+    metadata |= {"model_revision": pipeline_module.MODEL_REVISION, "base_state_digest": "", "notes": ""}
+    metadata["class_names"] = json.dumps(list(SIGN_CLASSES))
+    metadata["frozen_prefixes"] = json.dumps([pipeline_module.BACKBONE_PREFIX])
+    tensors = {k: v.clone() for k, v in load_file(str(path)).items()}
+    error, message = ValueError, "artifact carries tensors the model does not have"
+    if damage.startswith("renamed"):
+        renamed = {_under_the_other_major(k): v for k, v in tensors.items()}
+        assert len(renamed.keys() - tensors.keys()) == 14  # 3 attentions, 2 x fc1 and fc2; weight and bias
+        tensors = renamed
+    if damage.endswith("unknown"):
+        tensors["extra.weight"] = torch.zeros(2)
+    if damage == "missing":
+        del tensors["bbox_predictor.layers.0.weight"]
+        message = "artifact is missing trainable tensors"
+    if damage == "shape":
+        tensors["bbox_predictor.layers.0.weight"] = torch.zeros(3, 3)
+        error, message = RuntimeError, "size mismatch for bbox_predictor.layers.0.weight"
+    save_file(tensors, str(path), metadata=metadata)
+
+    before = {k: v.clone() for k, v in target.model.state_dict().items()}
+    with pytest.raises(error, match=message) as refusal:
+        target.apply_artifact(path)
+    after = target.model.state_dict()
+    assert [k for k in before if not torch.equal(before[k], after[k])] == []
+    assert target.adapted is False and target.source == "tiny"
+    saved, here = ("4.x", "5.x") if MAJOR >= 5 else ("5.x", "4.x")
+    cause = f"saved under transformers {saved} and this is transformers {here}"
+    assert (cause in str(refusal.value)) is (damage == "renamed")
+    assert ("re-export it" in str(refusal.value)) is (damage == "renamed")

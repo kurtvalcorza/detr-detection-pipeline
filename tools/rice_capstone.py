@@ -187,6 +187,81 @@ def torch_runtime():
     return torch
 
 
+# transformers 5.x compatibility: every load keeps what 4.57.6 ran, so the recorded results stay comparable.
+# The full account is in src/detr_detection_pipeline/pipeline.py; this file travels alone in the notebook.
+# - Image processors load on the PIL backend (5.x defaults to torchvision, whose pixel_values differ).
+# - DETR runs eager attention in 4.57.6's order, scaling the query before the score product (5.x builds it
+#   with sdpa, and its own eager scales after). The padding mask is registered under the same name; 5.x
+#   passes no mask for a name AttentionMaskInterface does not know.
+# - Training draws one torch.rand([]) per encoder and decoder layer, as 4.57.6's LayerDrop (rate 0.0) did.
+DETR_ATTENTION = "detr_eager_457"
+
+
+def transformers_5():
+    import transformers
+
+    return int(transformers.__version__.split(".", 1)[0]) >= 5
+
+
+def _eager_457_attention(module, query, key, value, attention_mask, scaling=None, dropout=0.0, **kwargs):
+    """Eager attention in 4.57.6's order: scale the query, then bmm over (batch * heads); 5.x's signature."""
+    import torch
+
+    if scaling is None:
+        scaling = query.size(-1) ** -0.5
+    batch, heads, q_len, head_dim = query.shape
+    k_len = key.shape[2]
+    weights = torch.bmm(
+        (query * scaling).reshape(batch * heads, q_len, head_dim),
+        key.reshape(batch * heads, k_len, key.shape[3]).transpose(1, 2),
+    ).view(batch, heads, q_len, k_len)
+    if attention_mask is not None:
+        weights = weights + attention_mask
+    weights = torch.nn.functional.softmax(weights, dim=-1)
+    weights = torch.nn.functional.dropout(weights, p=dropout, training=module.training)
+    output = torch.bmm(weights.reshape(batch * heads, q_len, k_len), value.reshape(batch * heads, k_len, -1))
+    return output.view(batch, heads, q_len, -1).transpose(1, 2).contiguous(), weights
+
+
+def detr_load_kwargs():
+    """4.x: eager, no timm backbone download. 5.x: the registered attention, no such keyword."""
+    if not transformers_5():
+        return {"attn_implementation": "eager", "use_pretrained_backbone": False}
+    from transformers import AttentionInterface
+    from transformers.masking_utils import AttentionMaskInterface, eager_mask
+
+    AttentionInterface.register(DETR_ATTENTION, _eager_457_attention)
+    AttentionMaskInterface.register(DETR_ATTENTION, eager_mask)
+    return {"attn_implementation": DETR_ATTENTION}
+
+
+def _draw_like_layerdrop(module, args):
+    import torch
+
+    if module.training:
+        torch.rand([])
+
+
+def restore_layerdrop_draws(model):
+    if transformers_5():
+        for layer in (*model.model.encoder.layers, *model.model.decoder.layers):
+            layer.register_forward_pre_hook(_draw_like_layerdrop)
+    return model
+
+
+def pil_processor(auto_class, folder):
+    """Load through an Auto class on the PIL backend; refuse any other backend on 5.x."""
+    if not transformers_5():
+        return auto_class.from_pretrained(folder, local_files_only=True, trust_remote_code=False)
+    processor = auto_class.from_pretrained(
+        folder, backend="pil", local_files_only=True, trust_remote_code=False
+    )
+    name = type(getattr(processor, "image_processor", processor)).__name__
+    if not name.endswith("Pil"):
+        raise RuntimeError(f"Expected a PIL image processor, got {name}")
+    return processor
+
+
 def stage_model(root, key):
     from huggingface_hub import hf_hub_download
 
@@ -343,7 +418,7 @@ def features(root):
         .cuda()
         .eval()
     )
-    processor = AutoProcessor.from_pretrained(folder, local_files_only=True, trust_remote_code=False)
+    processor = pil_processor(AutoProcessor, folder)
     scores = []
     with torch.inference_mode():
         for start in range(0, len(pictures), 8):
@@ -492,11 +567,11 @@ def load_head(root):
 
 
 def detr_model(root, adapted=False):
-    from transformers import DetrForObjectDetection, DetrImageProcessor
+    from transformers import AutoImageProcessor, DetrForObjectDetection
 
     torch_runtime()
     folder = stage_model(root, "detr")
-    processor = DetrImageProcessor.from_pretrained(folder, local_files_only=True, trust_remote_code=False)
+    processor = pil_processor(AutoImageProcessor, folder)
     if dict(processor.size) != {"shortest_edge": 800, "longest_edge": 1333}:
         raise ValueError("Pinned DETR resizing differs from the frozen training recipe")
     model = (
@@ -506,7 +581,7 @@ def detr_model(root, adapted=False):
             id2label={0: "target_pest"},
             label2id={"target_pest": 0},
             ignore_mismatched_sizes=True,
-            use_pretrained_backbone=False,
+            **detr_load_kwargs(),
             local_files_only=True,
             trust_remote_code=False,
             use_safetensors=True,
@@ -514,6 +589,7 @@ def detr_model(root, adapted=False):
         .float()
         .cuda()
     )
+    restore_layerdrop_draws(model)
     if adapted:
         from safetensors.torch import load_file
 
