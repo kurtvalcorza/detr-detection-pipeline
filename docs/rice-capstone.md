@@ -1,6 +1,6 @@
 # Rice-pest exploratory capstone
 
-**Candidate: passing Colab T4 default Run all recorded on `main` (`9f85155`, 2026-09-28) and on `bfa45cc`; Colab CLI T4 default-path runs recorded on PR #6 heads `49a7ff8` (2026-10-12) and `0ee0de3` (2026-10-14, blob `991ab9aa`; history, REL14); the current blob `70ae0128` (`d7de0eb`, after the 2026-11 lock upgrades) has no hosted run yet, so that gate is open; maintainer review required.** The implementation is separate
+**Candidate: passing Colab T4 default Run all recorded on `main` (`9f85155`, 2026-09-28) and on `bfa45cc`; Colab CLI T4 default-path runs recorded on PR #6 heads `49a7ff8` (2026-10-12) and `0ee0de3` (2026-10-14, blob `991ab9aa`; history, REL14); the current blob `997190cf` (transformers 5.20.2) has a Colab CLI T4 default-path run on `76f55be` (2026-12-11), not a browser Run all; maintainer review required.** The implementation is separate
 from the original DETR tutorial. Original package code and original notebook are unchanged.
 
 ## Agreed scope and source audit
@@ -431,6 +431,45 @@ adapters and all features match. Every difference is explained by `b88bad5`:
 - Run-specific only: `runtime_sha256` / stage identity (new `capstone.py`), `environment.json`,
   `selected_policy.json` (`selected_at_unix`; every printed policy field identical),
   `reload_expected.json` and `verification.json` (process IDs and the policy digest), timings.
+
+| Journey | Verdict |
+|---|---|
+| Preflight, isolated environment, mirror data preparation | Passed |
+| Features, classifier, detector, policy (incl. referral report) | Passed |
+| Evaluation, training-median baseline and error diagnosis (Section 7) | Passed |
+| Threshold and review-margin activity, controls off (Section 8) | Passed |
+| Fresh-process reload and report | Passed |
+| Section 8 controls switched on, BYOD, browser Run all (forms, uploads) | Not assessed (CLI) |
+| Zenodo fallback, repeated Run all | Not assessed in this run |
+
+Status stays **Candidate**; maintainer review required.
+
+### Colab CLI execution of `76f55be` — 2026-12-11 (PASSED, default path, CLI sequential, transformers 5.20.2)
+
+**Scope of this record:** this run covers the current blob `997190cf`, which moves the isolated environment to transformers 5.20.2 and huggingface-hub 1.32.0. The earlier records, all under 4.57.6, are history for it (REL14).
+
+| Field | Value |
+|---|---|
+| File | `docs/execution-evidence/2026-12-11-76f55be/DIMER_Philippine_Rice_Pest_Surveillance_Capstone_76f55be_colab-cli-t4.ipynb`, SHA-256 `7c65a0dc33ab5a9955739ea182a1516af1ba556359302f5b79303df0fcc14742` (byte copy of the CLI output); `..._76f55be_run_summary.json` `c795b0cadd6a2f9b85dc83423abd388104e7024d4513b6b0fd63174d0dd01f2c` (byte copy); `..._76f55be_exec.log` captured `1555725b29e32e30a316faea438beb032cd7b098b0ddabd295a513c848dac6dc`, committed `c29a307492f09822dcde1874193a39a0211d2dd785fc7c3213dcbc7be1a3b0af` (2 local-path replacements by `<local-run-dir>`) |
+| Subject | commit `76f55be293fb204d92dd77206f9a6c4eb2ef6b4f` (branch `deps/transformers-5.20.2`) / notebook blob `997190cf772b8db0b22ee7e321c57cc036e3ded3` (`readable_source_revision` `a509127`) |
+| Source match | All 22 cells, ids and order identical to the blob; no `# @param` or other diffs |
+| Runtime | Colab CLI sequential execution (`colab exec -f`; CLI version not recorded in the evidence files), fresh Colab Tesla T4 VM (session `suite-detr-76f55be-7c5e`, released after the run); isolated environment from the hashed lock |
+| Executed cells | All 10 code cells in order in one kernel (order from `exec.log` "Executing cell k/10"; the CLI sets no execution counts); no error outputs; exit 0; 1,189.6 s wall (2026-12-11 06:24:16 UTC start) |
+| Data preparation | 200 images, 8,463,531 bytes, all SHA-256 verified, `'source': 'mirror'` |
+| Stage time | 1,056.0 s total (prepare 0.8, features 220.3, classifier 3.9, detector 298.8, policy 248.3, evaluate 253.1, activity 0.8, reload 30.0) |
+| Peak GPU memory | 1,828,172,800 bytes allocated (features stage, same as the `0ee0de3` run) |
+| Reload | Fresh process; identical labels, counts and referrals; CSV/metric parity true; `images_checked` 2 (first two held-out images, a spot check) |
+| Evidence boundary | A Colab CLI execution, **not a browser Run all**: forms not rendered (the Section 8 controls ran at their defaults, both off), uploads not exercised. Saved outputs were inspected; execution was not independently repeated. |
+
+Comparison with the `0ee0de3` run of 2026-10-14 under transformers 4.57.6 (every printed line at full
+length, after removing run directories, timings, memory figures and digests): the only printed metrics that
+differ are 7 of the classifier's validation cross-entropies (epochs 2, 4, 7, 12, 16, 17 and 20), by up
+to 3e-8, for example 0.16695094108581543 → 0.16695097088813782 at epoch 20. The detector training
+losses and validation AP50, the held-out metrics and counts (445 retained test detections), the
+detector threshold 0.9, the review margin 0.00523372 and the referral report (0/337 validation, 0/445
+test) are equal. The digests were not compared. The 5.20.2 run also prints model load reports, two text-config token-id
+warnings while loading, and ``You passed `num_labels=1` which is incompatible to the `id2label` map of
+length `91` `` when the detector is re-headed.
 
 | Journey | Verdict |
 |---|---|
