@@ -86,6 +86,18 @@ def test_a_mixed_size_batch_keeps_its_padding_mask(rice_detr):
     assert torch.allclose(registered, eager, atol=1e-4, rtol=0)
 
 
+def test_the_457_attention_scales_the_query_before_the_score_product():
+    # 4.57.6: bmm(q * scaling, k^T); 5.x's own eager attention: matmul(q, k^T) * scaling, which rounds differently.
+    gen = torch.Generator().manual_seed(0)
+    q, k, v = (torch.randn(2, 8, 30, 32, generator=gen) for _ in range(3))
+    scaling = 32**-0.5
+    out, weights = run._eager_457_attention(torch.nn.Module().eval(), q, k, v, None, scaling=scaling)
+    ref = torch.bmm((q * scaling).reshape(16, 30, 32), k.reshape(16, 30, 32).transpose(1, 2)).softmax(dim=-1)
+    ref_out = torch.bmm(ref, v.reshape(16, 30, 32)).view(2, 8, 30, 32).transpose(1, 2)
+    assert torch.equal(weights, ref.view(2, 8, 30, 30))
+    assert torch.equal(out, ref_out)
+
+
 def test_pil_processor_asks_for_and_checks_the_pil_backend():
     """SigLIP 2 loads through AutoProcessor, so its image processor sits one level down."""
 
