@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Mapping, Sequence
+import re
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -256,6 +257,38 @@ def restore_layerdrop_draws(model: Any) -> Any:
             layer.register_forward_pre_hook(_draw_like_layerdrop)
             layer._layerdrop_draw_restored = True
     return model
+
+
+# transformers 5.x renamed DETR's state-dict tensors (4.x pattern, 5.x form). from_pretrained maps the base
+# checkpoint's names; an adapter carries state-dict names, so it fits one major version only.
+_RENAMES_4_TO_5 = (
+    (r"^(model\.(?:en|de)coder\.layers\.\d+\.(?:self|encoder)_attn)\.out_proj\.", r"\1.o_proj."),
+    (r"^(model\.(?:en|de)coder\.layers\.\d+)\.(fc[12])\.", r"\1.mlp.\2."),
+    (r"^model\.backbone\.conv_encoder\.model\.", "model.backbone.model."),
+)
+
+
+def _in_5x_names(names: Iterable[str]) -> set[str]:
+    """The tensor names with the 4.x DETR names written the 5.x way."""
+    renamed = set()
+    for name in names:
+        for pattern, new in _RENAMES_4_TO_5:
+            name = re.sub(pattern, new, name)
+        renamed.add(name)
+    return renamed
+
+
+def _rename_cause(unexpected: list[str], stray: list[str], state: Iterable[str]) -> str:
+    """The sentence that names the 4.x/5.x rename when it alone explains an adapter's unknown names."""
+    unknown = _in_5x_names(unexpected)
+    if not (unknown <= _in_5x_names(state) and _in_5x_names(stray) <= unknown):
+        return ""
+    saved, here = ("4.x", "5.x") if unknown != set(unexpected) else ("5.x", "4.x")
+    return (
+        f"; it was saved under transformers {saved} and this is transformers {here}, which names these "
+        "tensors differently: an adapter does not cross the major version, so re-export it under "
+        f"transformers {here}, the version that loads it"
+    )
 
 
 def load_image_processor(location: str | Path, **common: Any) -> Any:
@@ -1059,7 +1092,10 @@ class DetrDetectionPipeline:
         }
 
     def apply_artifact(self, path: str | Path) -> None:
-        """Load adapter tensors onto this (base) pipeline; refuse any tensor set that does not fit."""
+        """Load adapter tensors onto this (base) pipeline; refuse any tensor set that does not fit.
+
+        Names and shapes are checked before anything is written: a refused adapter changes no tensor.
+        """
         from safetensors.torch import load_file
 
         metadata = self.read_artifact_metadata(path)
@@ -1070,14 +1106,23 @@ class DetrDetectionPipeline:
             raise ValueError("artifact was exported against a different base model.safetensors digest")
         tensors = load_file(str(path), device="cpu")
         prefixes = tuple(metadata["frozen_prefixes"])
-        result = self.model.load_state_dict(tensors, strict=False)
-        if result.unexpected_keys:
+        state = self.model.state_dict()
+        stray = [key for key in state if key not in tensors and not key.startswith(prefixes)]
+        unexpected = [key for key in tensors if key not in state]
+        if unexpected:
             raise ValueError(
-                f"artifact carries tensors the model does not have: {result.unexpected_keys[:5]}"
+                f"artifact carries tensors the model does not have: {unexpected[:5]}"
+                + _rename_cause(unexpected, stray, state)
             )
-        stray = [key for key in result.missing_keys if not any(key.startswith(p) for p in prefixes)]
         if stray:
             raise ValueError(f"artifact is missing trainable tensors: {stray[:5]}")
+        for key, value in tensors.items():
+            if value.shape != state[key].shape:
+                raise RuntimeError(
+                    f"size mismatch for {key}: copying a param with shape {value.shape} from checkpoint, "
+                    f"the shape in current model is {state[key].shape}."
+                )
+        self.model.load_state_dict(tensors, strict=False)
         self.model.eval()
         self.adapted = True
         self.frozen_prefixes = prefixes
